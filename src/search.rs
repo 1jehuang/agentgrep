@@ -1,6 +1,6 @@
 use crate::cli::GrepArgs;
 use crate::structure::{StructureItem, extract_file_structure};
-use crate::workspace::{SearchScope, collect_file_entries, read_text_file};
+use crate::workspace::{SearchScope, can_use_rg, collect_entries, read_text_file};
 use regex::Regex;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -158,24 +158,34 @@ fn run_grep_inner(root: &Path, args: &GrepArgs) -> Result<GrepResult, String> {
     // Validate even paths-only queries before asking rg, keeping diagnostics
     // independent of backend availability.
     let _ = Matcher::new(&args.query, args.regex)?;
-    if let Some(result) = run_grep_with_rg(root, args)? {
+    // rg's --max-filesize does not apply to explicit file operands. Use the
+    // bounded reader directly for those, including named logs and state files.
+    if can_use_rg(&grep_scope(root, args))?
+        && let Some(result) = run_grep_with_rg(root, args)?
+    {
         return Ok(result);
     }
 
     run_grep_native(root, args)
 }
 
-fn run_grep_native(root: &Path, args: &GrepArgs) -> Result<GrepResult, String> {
-    let matcher = Matcher::new(&args.query, args.regex)?;
-    let scope = SearchScope {
+fn grep_scope<'a>(root: &'a Path, args: &'a GrepArgs) -> SearchScope<'a> {
+    SearchScope {
         root,
         file_type: args.file_type.as_deref(),
         glob: args.glob.as_deref(),
         hidden: args.hidden,
         no_ignore: args.no_ignore,
         follow: !args.no_follow,
-    };
-    let files = collect_file_entries(&scope);
+    }
+}
+
+fn run_grep_native(root: &Path, args: &GrepArgs) -> Result<GrepResult, String> {
+    let matcher = Matcher::new(&args.query, args.regex)?;
+    let files = collect_entries(
+        &grep_scope(root, args),
+        Some(crate::control::limits().max_file_bytes as u64),
+    );
     let worker_count = thread::available_parallelism()
         .map(|parallelism| parallelism.get())
         .unwrap_or(1)
@@ -376,7 +386,7 @@ struct RgDisplayPath {
 }
 
 fn run_rg_paths_only(root: &Path, args: &GrepArgs) -> Result<Option<Vec<RgDisplayPath>>, String> {
-    let mut command = build_rg_command(root, args);
+    let mut command = build_rg_command(root, args)?;
     command.arg("--files-with-matches");
     command.arg("--null");
     command.arg(".");
@@ -469,7 +479,7 @@ fn run_rg_plain_search(
     root: &Path,
     args: &GrepArgs,
 ) -> Result<Option<std::process::Output>, String> {
-    let mut command = build_rg_command(root, args);
+    let mut command = build_rg_command(root, args)?;
     command.arg("--line-number");
     command.arg("--column");
     command.arg("--with-filename");
@@ -483,7 +493,7 @@ fn run_rg_json_search(
     root: &Path,
     args: &GrepArgs,
 ) -> Result<Option<std::process::Output>, String> {
-    let mut command = build_rg_command(root, args);
+    let mut command = build_rg_command(root, args)?;
     command.arg("--json");
     command.arg("--line-number");
     command.arg("--with-filename");
@@ -518,7 +528,8 @@ fn run_rg_output(mut command: Command) -> Result<Option<std::process::Output>, S
     }
 }
 
-fn build_rg_command(root: &Path, args: &GrepArgs) -> Command {
+fn build_rg_command(root: &Path, args: &GrepArgs) -> Result<Command, String> {
+    let exclusions = crate::exclusions::Exclusions::for_directory(root)?;
     let mut command = Command::new("rg");
     command.current_dir(root);
     // Isolate agentgrep from the user's ripgrep configuration so the rg fast
@@ -565,7 +576,16 @@ fn build_rg_command(root: &Path, args: &GrepArgs) -> Command {
         command.arg("--type").arg("agft");
     }
 
+    // Bound inputs in the child, not just captured output. A no-match search
+    // or --files-with-matches can read gigabytes without producing a line.
     command
+        .arg("--max-filesize")
+        .arg(crate::control::limits().max_file_bytes.to_string());
+    // rg gives the last matching -g precedence, even over --hidden/--no-ignore.
+    for glob in exclusions.globs {
+        command.arg("-g").arg(glob);
+    }
+    Ok(command)
 }
 
 fn parse_rg_plain(

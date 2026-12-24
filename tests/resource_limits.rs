@@ -32,6 +32,54 @@ fn token() -> Arc<AtomicBool> {
 }
 
 #[test]
+fn traversal_is_bounded_even_without_matches_and_prunes_before_descent() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("runtime[1]");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::write(dir.path().join("code.rs"), "fn main() {}\n").unwrap();
+    for i in 0..8 {
+        std::fs::write(state.join(format!("{i}.rs")), "fn history() {}\n").unwrap();
+    }
+    let limits = SearchLimits {
+        max_entries: 2,
+        ..SearchLimits::default()
+    };
+    for args in [
+        vec!["grep", "absent"],
+        vec!["grep", "absent", "--paths-only"],
+    ] {
+        let error = search(dir.path(), &args, limits.clone(), token()).unwrap_err();
+        assert!(error.contains("entries"), "{error}");
+    }
+
+    for command in [
+        ["agentgrep", "grep", "absent"],
+        ["agentgrep", "find", "code"],
+    ] {
+        let control = SearchControl::new(token(), limits.clone()).with_state_dirs([state.clone()]);
+        with_search_control(control, || {
+            match Cli::try_parse_from(command).unwrap().command {
+                Command::Grep(args) => assert_eq!(
+                    agentgrep::search::run_grep(dir.path(), &args)
+                        .unwrap()
+                        .total_files,
+                    0
+                ),
+                Command::Find(args) => assert_eq!(
+                    agentgrep::find::run_find(dir.path(), &args)
+                        .unwrap()
+                        .files
+                        .len(),
+                    1
+                ),
+                _ => unreachable!(),
+            }
+        })
+        .unwrap();
+    }
+}
+
+#[test]
 fn cancelled_scope_rejects_every_search_mode_and_restores_thread_state() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("needle.rs"), "fn needle() {}\n").unwrap();

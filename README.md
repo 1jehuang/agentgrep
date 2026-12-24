@@ -68,12 +68,26 @@ Current properties:
 Searches have finite per-call budgets rather than buffering arbitrary subprocess
 output or retaining an entire large directory tree. Default limits include a
 30-second deadline, 16 MiB of subprocess stdout, 1 MiB of stderr, 8 MiB per source
-file, 64 MiB of cumulative source reads, 100,000 visited directory entries and
+file, 64 MiB of cumulative native source reads, 100,000 directory entries and
 100,000 matches and structure items (each). Individual lines are bounded to
 1 MiB and native files to 100,000 lines. All public `run_*` calls install these
 defaults unless the caller supplies a `control::SearchLimits` scope.
 These are input/work budgets, not a promise that total process RSS equals a
 particular byte count.
+
+Recursive grep, find and trace skip `.jcode/`, `.codex/`, configured
+`JCODE_HOME` and `CODEX_HOME` directories, and `*.log` entries. These exclusions
+apply before descent, including with `--hidden`, `--no-ignore` or a positive
+glob. Searching a state home or its log/session tree directly returns an error.
+Pass a specific file instead: `agentgrep grep timeout --path ./debug.log`.
+This reads only that file, never siblings. You can also target a specific
+source directory such as `.jcode/skills`.
+
+Recursive grep excludes files larger than the per-file limit on **both**
+backends. A named file over the limit returns an error. Before starting rg,
+grep checks the directory entry budget even for no-match and paths-only queries.
+If a followed link would reintroduce state or a log, the native walker prunes it
+instead. The native read budget is not a cap on rg's total disk I/O.
 
 A budget failure is an error, not an empty search result or silently truncated
 success. Narrow the path, glob, or file type and retry. Grep and find retain their
@@ -82,10 +96,12 @@ external trees or Windows junctions.
 
 Library hosts can install `control::SearchControl` with
 `control::with_search_control` inside their blocking worker and set its shared
-atomic cancellation token from the owning task. Cancellation and resource
-failures terminate and reap the ripgrep child. Native scans check the same
-control between traversal, read, and processing steps. Cancelling a host's async
-task alone is not sufficient unless the host also signals this token.
+atomic cancellation token from the owning task. Hosts with environment overlays
+can pass their effective state homes via `SearchControl::with_state_dirs`.
+Cancellation and resource failures terminate and reap the ripgrep child.
+Native scans check the same control between traversal, read, and processing
+steps. Cancelling a host's async task alone is not sufficient unless the host
+also signals this token.
 
 Create one control per search, using an `Arc<AtomicBool>` token set to `true`
 to cancel. Install the scope **inside** `spawn_blocking`, not on the async

@@ -3,6 +3,7 @@
 //! Install the scope *inside* a blocking worker. Setting the shared token to
 //! true cancels that search. Scopes restore their predecessor, even on unwind.
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -45,6 +46,7 @@ struct Usage {
     error: Option<String>,
     read: usize,
     entries: usize,
+    walk_entries: usize,
     matches: usize,
     items: usize,
 }
@@ -52,6 +54,7 @@ struct Usage {
 pub struct SearchControl {
     token: Arc<AtomicBool>,
     limits: SearchLimits,
+    state_dirs: Arc<[PathBuf]>,
     started: Instant,
     usage: Arc<Mutex<Usage>>,
 }
@@ -62,10 +65,35 @@ impl SearchControl {
         Self {
             token,
             limits,
+            state_dirs: default_state_dirs().collect(),
             started: Instant::now(),
             usage: Arc::default(),
         }
     }
+
+    /// Supply the host's effective state homes instead of the process environment
+    /// (e.g. an application using a per-session environment overlay).
+    pub fn with_state_dirs(mut self, dirs: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.state_dirs = dirs.into_iter().collect();
+        self
+    }
+}
+
+fn default_state_dirs() -> impl Iterator<Item = PathBuf> {
+    let home = std::env::home_dir();
+    [("JCODE_HOME", ".jcode"), ("CODEX_HOME", ".codex")]
+        .into_iter()
+        .filter_map(move |(key, default)| {
+            std::env::var_os(key)
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| home.as_ref().map(|dir| dir.join(default)))
+        })
+}
+
+pub(crate) fn state_dirs() -> Arc<[PathBuf]> {
+    with_current(|control| control.map(|c| c.state_dirs.clone()))
+        .unwrap_or_else(|| default_state_dirs().collect())
 }
 
 #[cfg(test)]
@@ -157,6 +185,7 @@ pub(crate) fn charge(kind: &str, amount: usize) -> Result<(), String> {
             let (counter, limit) = match kind {
                 "read bytes" => (&mut usage.read, c.limits.max_total_read_bytes),
                 "entries" => (&mut usage.entries, c.limits.max_entries),
+                "walk entries" => (&mut usage.walk_entries, c.limits.max_entries),
                 "structure items" => (&mut usage.items, c.limits.max_structure_items),
                 _ => (&mut usage.matches, c.limits.max_matches),
             };

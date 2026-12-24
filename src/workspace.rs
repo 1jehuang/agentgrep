@@ -1,3 +1,4 @@
+use crate::exclusions::Exclusions;
 use ignore::WalkBuilder;
 use ignore::overrides::{Override, OverrideBuilder};
 use std::fs;
@@ -64,8 +65,22 @@ impl TextFile {
     }
 }
 
-pub fn collect_file_entries(scope: &SearchScope<'_>) -> Vec<FileEntry> {
+fn directory_walk(
+    scope: &SearchScope<'_>,
+    rg_glob: Option<&str>,
+) -> Result<(WalkBuilder, Exclusions), String> {
+    let exclusions = Exclusions::for_directory(scope.root)?;
     let mut builder = WalkBuilder::new(scope.root);
+    // Use the same ordered -g rules as rg. In particular a positive glob may
+    // select hidden files, but must never re-include state or log files.
+    let mut overrides = OverrideBuilder::new(scope.root);
+    for glob in rg_glob
+        .into_iter()
+        .chain(exclusions.globs.iter().map(String::as_str))
+    {
+        overrides.add(glob).map_err(|e| e.to_string())?;
+    }
+    builder.overrides(overrides.build().map_err(|e| e.to_string())?);
     builder.hidden(!scope.hidden);
     // Follow symlinks so directly-symlinked files and symlinked directories are
     // searched, matching the rg fast path (which passes --follow). The ignore
@@ -86,8 +101,54 @@ pub fn collect_file_entries(scope: &SearchScope<'_>) -> Vec<FileEntry> {
         builder.add_custom_ignore_filename(".rgignore");
     }
 
+    Ok((builder, exclusions))
+}
+
+/// rg's --follow matches globs against the *alias*, not its target. Inspect
+/// names only, with a separate traversal budget even for no-match searches.
+/// If a link would cross into state, use the pruning native walker instead.
+pub(crate) fn can_use_rg(scope: &SearchScope<'_>) -> Result<bool, String> {
+    if scope.root.is_file() {
+        return Ok(false);
+    }
+    let (builder, exclusions) = directory_walk(scope, scope.glob)?;
+    for entry in builder.build() {
+        crate::control::charge("walk entries", 1)?;
+        if scope.follow
+            && let Ok(entry) = entry
+            && !exclusions.allow_entry(&entry)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub fn collect_file_entries(scope: &SearchScope<'_>) -> Vec<FileEntry> {
+    collect_entries(scope, None)
+}
+
+pub(crate) fn collect_entries(scope: &SearchScope<'_>, max_size: Option<u64>) -> Vec<FileEntry> {
+    let explicit_file = scope.root.is_file();
+    let (base, builder) = if explicit_file {
+        // Direct file access must never enumerate a parent directory or
+        // interpret the file's name as a glob. Normal read limits still apply.
+        let mut builder = WalkBuilder::new(scope.root);
+        builder.max_depth(Some(0));
+        (scope.root.parent().unwrap_or(scope.root), builder)
+    } else {
+        let Ok((mut builder, exclusions)) =
+            directory_walk(scope, None).map_err(crate::control::fail)
+        else {
+            return Vec::new();
+        };
+        if scope.follow {
+            builder.filter_entry(move |entry| exclusions.allow_entry(entry));
+        }
+        (scope.root, builder)
+    };
     let file_type = scope.file_type.map(normalize_file_type);
-    let glob = scope.glob.and_then(|g| build_glob(scope.root, g));
+    let glob = scope.glob.and_then(|g| build_glob(base, g));
     let mut files = Vec::new();
 
     for entry in builder.build() {
@@ -101,10 +162,15 @@ pub fn collect_file_entries(scope: &SearchScope<'_>) -> Vec<FileEntry> {
         // Without --follow, rg skips symlinked files entirely (the walker
         // yields the symlink entry, but `is_file()` stats through it). Skip
         // them here too so the native path stays in parity.
-        if !scope.follow && entry.path_is_symlink() {
+        if !explicit_file && !scope.follow && entry.path_is_symlink() {
             continue;
         }
-        if !path.is_file() {
+        let Ok(metadata) = path.metadata() else {
+            continue;
+        };
+        if !metadata.is_file()
+            || (!explicit_file && max_size.is_some_and(|max| metadata.len() > max))
+        {
             continue;
         }
         if let Some(expected_ext) = file_type.as_deref()
@@ -117,9 +183,9 @@ pub fn collect_file_entries(scope: &SearchScope<'_>) -> Vec<FileEntry> {
         {
             continue;
         }
-        let relative_path = normalize_display_path(scope.root, path);
+        let relative_path = normalize_display_path(base, path);
 
-        let relative_raw = relative_raw_bytes(scope.root, path);
+        let relative_raw = relative_raw_bytes(base, path);
         files.push(FileEntry {
             path: path.to_path_buf(),
             relative_path,

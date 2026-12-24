@@ -59,7 +59,7 @@ pub struct GrepArgs {
     #[arg(long = "no-follow")]
     pub no_follow: bool,
 
-    /// Optional root path to search instead of the current directory.
+    /// Directory or single file. Recursive searches skip agent state and *.log.
     #[arg(long)]
     pub path: Option<String>,
 
@@ -108,7 +108,7 @@ pub struct FindArgs {
     #[arg(long = "no-follow")]
     pub no_follow: bool,
 
-    /// Optional root path to search instead of the current directory.
+    /// Directory or single file. Recursive searches skip agent state and *.log.
     #[arg(long)]
     pub path: Option<String>,
 
@@ -173,7 +173,7 @@ pub struct SmartArgs {
     #[arg(long)]
     pub paths_only: bool,
 
-    /// Optional root path to search instead of the current directory.
+    /// Directory or single file. Recursive searches skip agent state and *.log.
     #[arg(long)]
     pub path: Option<String>,
 

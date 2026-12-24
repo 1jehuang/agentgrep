@@ -2,6 +2,7 @@ mod capture;
 pub mod cli;
 pub mod context;
 pub mod control;
+mod exclusions;
 pub mod find;
 pub mod outline;
 pub mod render;
